@@ -1,17 +1,21 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 
+import os
 import sys
 import time
 import random
+import platform
 import subprocess
-from os.path import exists
+from pathlib import Path
 
 from NekoMimi import utils as nm
 from NekoMimi import colourimi
 
 __author__ = "NekoMimiOfficial"
-__email__ = "nekomimi@tilde,team"
+__email__ = "nekomimi@tilde.team"
 __version__ = "1.0.0"
+
+IS_MACOS = platform.system() == "Darwin"
 
 
 class Pallet:
@@ -69,10 +73,8 @@ kprint(banner, Pallet.mochaFG)
 kprint(__disclaimer__, Pallet.text2)
 
 # variables
-FS = ["", "--fullscreen"]
-PWD = subprocess.getoutput("pwd")
-HOME = subprocess.getoutput("echo $HOME")
-DEF_CONFIG = f"{HOME}/.config/VDockLite/settings.conf"
+HOME = Path.home()
+DEF_CONFIG = HOME / ".config" / "VDockLite" / "settings.conf"
 
 # argv handler
 if "--version" in sys.argv:
@@ -87,7 +89,7 @@ fullscreen 0
 
 
 def conf_parse(conf):
-    data = nm.read(conf)
+    data = nm.read(str(conf))
     tks = {}
     lines = data.split("\n")
     for line in lines:
@@ -112,14 +114,14 @@ def safeRules(rawTOKENS):
     return rawTOKENS
 
 
-if exists(DEF_CONFIG):
+if DEF_CONFIG.exists():
     kprint("Loading from file", Pallet.catYellow)
     flags = conf_parse(DEF_CONFIG)
     flags = safeRules(flags)
 else:
     kprint("No config file found", Pallet.catRed)
-    subprocess.getoutput("mkdir ~/.config/VDockLite/")
-    nm.write(DEF_CONF, DEF_CONFIG)
+    DEF_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    nm.write(DEF_CONF, str(DEF_CONFIG))
     flags = conf_parse(DEF_CONFIG)
     flags = safeRules(flags)
 
@@ -143,25 +145,81 @@ kprint(settings, Pallet.catPurr)
 print("")
 
 
+def find_vita():
+    """Returns (found: bool, device: str) for the connected PSVita.
+
+    On Linux the device is a /dev/videoX path.
+    On macOS the device is the AVFoundation device index (as a string).
+    """
+    if IS_MACOS:
+        # system_profiler lists cameras in the same order AVFoundation enumerates them,
+        # so the position in the output gives us the correct device-index for GStreamer.
+        output = subprocess.getoutput("system_profiler SPCameraDataType 2>/dev/null")
+        index = 0
+        for line in output.splitlines():
+            line = line.strip()
+            if line.endswith(":") and not line.startswith("Camera"):
+                if line.rstrip(":") == "PSVita":
+                    return True, str(index)
+                index += 1
+        return False, None
+    else:
+        output = subprocess.getoutput("v4l2-ctl --list-devices 2>/dev/null")
+        lines = output.split("\n")
+        for i, line in enumerate(lines):
+            if line.startswith("PSVita"):
+                if i + 1 < len(lines):
+                    return True, lines[i + 1].strip()
+        return False, None
+
+
+def launch_player(device, fullscreen):
+    if IS_MACOS:
+        # mpv uses ffmpeg's AVFoundation input which is incompatible with udcd_uvc on macOS.
+        # GStreamer's avfvideosrc uses the native AVFoundation API (same as QuickTime) and works correctly.
+        sink = "osxvideosink fullscreen=true" if fullscreen else "osxvideosink"
+        cmd = ["gst-launch-1.0", "avfvideosrc", f"device-index={device}",
+               "!", "queue", "!", "videoconvert", "!", "queue", "!", sink]
+    else:
+        cmd = ["mpv", f"av://v4l2:{device}", "--profile=low-latency", "--untimed"]
+        if fullscreen:
+            cmd.append("--fullscreen")
+    return subprocess.Popen(cmd)
+
+
 def mainProc():
     kprint("Vita ready to connect", Pallet.catOrange)
 
-    while True:
-        devices = subprocess.getoutput("v4l2-ctl --list-devices")
-        lines = devices.split("\n")
-        i = 0
-        for line in lines:
-            i += 1
-            if line.startswith("PSVita"):
-                subprocess.getoutput("pkill mpv")
+    player_proc = None
+
+    try:
+        while True:
+            found, device = find_vita()
+
+            if found and player_proc is None:
                 kprint("Vita plugged in!", Pallet.catBlue)
-                vdev = f"/dev/video{lines[i][-1]}"
-                kprint(f"Vita on> {vdev}", Pallet.catYellow)
+                kprint(f"Vita on> {'PSVita (index ' + device + ')' if IS_MACOS else device}", Pallet.catYellow)
                 print("\n===============================\n")
-                subprocess.getoutput(
-                    f"mpv av://v4l2:{vdev} --profile=low-latency --untimed {FS[settings.full]}"
-                )
-        time.sleep(1)
+                player_proc = launch_player(device, settings.full)
+
+            elif not found and player_proc is not None:
+                kprint("Vita disconnected", Pallet.catRed)
+                player_proc.terminate()
+                player_proc = None
+                time.sleep(3)
+
+            # Player exited on its own (e.g. user closed the window)
+            if player_proc is not None and player_proc.poll() is not None:
+                player_proc = None
+                time.sleep(3)
+
+            time.sleep(1)
+
+    except KeyboardInterrupt:
+        if player_proc is not None:
+            player_proc.terminate()
+        kprint("\nExiting VDockLite", Pallet.text2)
+        exit(0)
 
 
 if __name__ == "__main__":
